@@ -229,11 +229,15 @@ if selected_mode == "チートシート (音の確認)":
     
     cheat_audios = get_cheat_audios()
     
-    cols = st.columns(3)
-    for i, note in enumerate(NOTE_NAMES):
-        with cols[i % 3]: 
-            st.markdown(f"**{note}**")
-            st.audio(cheat_audios[note], format="audio/wav")
+    # 修正ポイント：3音ずつグループにして行（row）を作るように変更
+    for i in range(0, len(NOTE_NAMES), 3):
+        cols = st.columns(3)
+        for j in range(3):
+            if i + j < len(NOTE_NAMES):
+                note = NOTE_NAMES[i + j]
+                with cols[j]: 
+                    st.markdown(f"**{note}**")
+                    st.audio(cheat_audios[note], format="audio/wav")
 
 
 # ----------------------------------------------------
