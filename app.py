@@ -1,0 +1,342 @@
+import streamlit as st
+import numpy as np
+import scipy.io.wavfile as wavf
+import io
+import random
+import re
+import time
+
+# --- 1. 周波数と和音の定義 ---
+NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
+PIANO_NOTES = {}
+KEY_TO_NOTE = {}
+
+for n in range(16, 88):
+    freq = 440.0 * (2.0 ** ((n - 49) / 12.0))
+    note_index = (n + 8) % 12
+    octave = (n + 8) // 12
+    note_name = f"{NOTE_NAMES[note_index]}{octave}"
+    PIANO_NOTES[note_name] = freq
+    KEY_TO_NOTE[n] = note_name
+
+CHORD_INTERVALS_3 = {
+    'Major': [0, 4, 7], 'Minor': [0, 3, 7], 'Diminished (dim)': [0, 3, 6],
+    'Augmented (aug)': [0, 4, 8], 'sus2': [0, 2, 7], 'sus4': [0, 5, 7]
+}
+
+CHORD_INTERVALS_4 = {
+    'Major 7th (M7)': [0, 4, 7, 11], 'Minor 7th (m7)': [0, 3, 7, 10],
+    'Dominant 7th (7)': [0, 4, 7, 10], 'Minor 7th flat 5 (m7b5)': [0, 3, 6, 10],
+    'Diminished 7th (dim7)': [0, 3, 6, 9]
+}
+
+def generate_chord_notes(note_names, inversion=0, base_octave=4):
+    n_notes = len(note_names)
+    inversion = inversion % n_notes
+    shifted_notes = note_names[inversion:] + note_names[:inversion]
+    
+    result = []
+    current_octave = base_octave
+    prev_index = NOTE_NAMES.index(shifted_notes[0])
+    result.append(f"{shifted_notes[0]}{current_octave}")
+    
+    for note in shifted_notes[1:]:
+        idx = NOTE_NAMES.index(note)
+        if idx <= prev_index:
+            current_octave += 1
+        result.append(f"{note}{current_octave}")
+        prev_index = idx
+    return result
+
+def get_chord_options(mode, step_choice):
+    if mode == "3和音モード (コード当て)":
+        allowed = ['Major', 'Minor']
+        if any(s in step_choice for s in ["ステップ2", "ステップ3", "ステップ4"]):
+            allowed += ['Diminished (dim)', 'Augmented (aug)']
+        if "ステップ4" in step_choice:
+            allowed += ['sus2', 'sus4']
+        return allowed
+    elif mode == "4和音モード (セブンス当て)":
+        allowed = ['Major 7th (M7)', 'Minor 7th (m7)', 'Dominant 7th (7)']
+        if any(s in step_choice for s in ["ステップ2", "ステップ3"]):
+            allowed += ['Minor 7th flat 5 (m7b5)', 'Diminished 7th (dim7)']
+        return allowed
+    return []
+
+# --- 2. ピアノ風の音声データを生成 ---
+def create_sequence_audio_bytes(sequence_frequencies, duration_per_chord=2.0, gap_duration=0.6, sample_rate=44100):
+    all_waves = []
+    gap_wave = np.zeros(int(gap_duration * sample_rate)) 
+    
+    for frequencies in sequence_frequencies:
+        t = np.linspace(0, duration_per_chord, int(sample_rate * duration_per_chord), False)
+        wave = np.zeros_like(t)
+        
+        for freq in frequencies:
+            note_wave = (
+                1.00 * np.sin(2 * np.pi * freq * t) +
+                0.50 * np.sin(2 * np.pi * freq * 2 * t) +
+                0.25 * np.sin(2 * np.pi * freq * 3 * t) +
+                0.10 * np.sin(2 * np.pi * freq * 4 * t)
+            )
+            attack_time = 0.02
+            attack_samples = int(attack_time * sample_rate)
+            envelope = np.ones_like(t)
+            if attack_samples > 0:
+                envelope[:attack_samples] = np.linspace(0, 1, attack_samples)
+            decay_rate = 3.0 
+            envelope[attack_samples:] = np.exp(-decay_rate * (t[attack_samples:] - attack_time))
+            wave += note_wave * envelope
+            
+        if len(frequencies) > 0:
+            wave = wave / np.max(np.abs(wave)) * 0.8 
+        all_waves.append(wave)
+        
+    final_wave = []
+    for i, w in enumerate(all_waves):
+        final_wave.append(w)
+        if i < len(all_waves) - 1:
+            final_wave.append(gap_wave) 
+            
+    final_wave = np.concatenate(final_wave)
+    audio_data = np.int16(final_wave * 32767)
+    
+    virtual_file = io.BytesIO()
+    wavf.write(virtual_file, sample_rate, audio_data)
+    return virtual_file.getvalue()
+
+# --- 3. 状態管理 ---
+if 'start_time' not in st.session_state:
+    st.session_state.start_time = time.time()
+if 'current_answer' not in st.session_state:
+    st.session_state.current_answer = []
+if 'audio_data' not in st.session_state:
+    st.session_state.audio_data = None
+if 'options' not in st.session_state:
+    st.session_state.options = []
+if 'actual_note' not in st.session_state:
+    st.session_state.actual_note = []
+if 'current_mode' not in st.session_state:
+    st.session_state.current_mode = None
+if 'current_seq_len' not in st.session_state:
+    st.session_state.current_seq_len = 1
+
+# --- 単一の問題を生成するヘルパー関数 ---
+def generate_single_question(mode, step_choice):
+    if mode == "単音モード":
+        ans_full, freq = random.choice(list(PIANO_NOTES.items()))
+        base_note = re.sub(r'\d+', '', ans_full)
+        return [freq], base_note, ans_full
+        
+    elif mode == "2和音モード (2音当て)":
+        root_key_num = random.randint(28, 52)
+        interval = random.randint(1, 12)
+        n1_full = KEY_TO_NOTE[root_key_num]
+        n2_full = KEY_TO_NOTE[root_key_num + interval]
+        return [PIANO_NOTES[n1_full], PIANO_NOTES[n2_full]], sorted([re.sub(r'\d+', '', n1_full), re.sub(r'\d+', '', n2_full)]), f"({n1_full}, {n2_full})"
+        
+    elif mode in ["3和音モード (コード当て)", "4和音モード (セブンス当て)"]:
+        is_4_chord = mode == "4和音モード (セブンス当て)"
+        allowed = get_chord_options(mode, step_choice)
+        
+        if is_4_chord:
+            allow_inv = "ステップ3" in step_choice
+            intervals_dict = CHORD_INTERVALS_4
+            max_inv = 3
+        else:
+            allow_inv = "ステップ3" in step_choice or "ステップ4" in step_choice
+            intervals_dict = CHORD_INTERVALS_3
+            max_inv = 2
+
+        root_idx = random.randint(0, 11)
+        root_note = NOTE_NAMES[root_idx]
+        qual = random.choice(allowed)
+        intervals = intervals_dict[qual]
+        
+        chord_base_notes = [NOTE_NAMES[(root_idx + iv) % 12] for iv in intervals]
+        inversion = random.randint(0, max_inv) if allow_inv else 0
+        base_octave = random.randint(3, 4) 
+        
+        chord_notes_with_octave = generate_chord_notes(chord_base_notes, inversion, base_octave)
+        frequencies = [PIANO_NOTES[n] for n in chord_notes_with_octave]
+        
+        # 答えの辞書に「コードの構成音（オクターブ番号を除いたもの）」も保存する
+        base_notes_only = [re.sub(r'\d+', '', n) for n in chord_notes_with_octave]
+        ans_dict = {
+            'root': root_note, 
+            'quality': qual, 
+            'notes': base_notes_only # 判定用に追加
+        }
+        
+        inv_txt = "基本形" if inversion == 0 else f"第{inversion}転回形"
+        actual_txt = f"{root_note} {qual} / {inv_txt} ({', '.join(chord_notes_with_octave)})"
+        
+        return frequencies, ans_dict, actual_txt
+
+def generate_new_question():
+    mode = st.session_state.mode_select
+    seq_len = st.session_state.seq_length
+    st.session_state.current_mode = mode
+    st.session_state.current_seq_len = seq_len
+    
+    step_choice = st.session_state.get('step_choice_3', "ステップ1") if "3和音" in mode else st.session_state.get('step_choice_4', "ステップ1")
+    st.session_state.options = get_chord_options(mode, step_choice)
+    
+    seq_freqs, answers, actuals = [], [], []
+    for _ in range(seq_len):
+        freqs, ans, act = generate_single_question(mode, step_choice)
+        seq_freqs.append(freqs)
+        answers.append(ans)
+        actuals.append(act)
+        
+    st.session_state.audio_data = create_sequence_audio_bytes(seq_freqs)
+    st.session_state.current_answer = answers
+    st.session_state.actual_note = actuals
+
+@st.fragment(run_every=1)
+def show_timer():
+    elapsed_seconds = int(time.time() - st.session_state.start_time)
+    m, s = divmod(elapsed_seconds, 60)
+    st.markdown(f"**⏱️ プレイ時間:** {m}分 {s:02}秒")
+
+# --- 4. 画面（UI）とロジック ---
+col_title, col_time = st.columns([3, 1])
+with col_title:
+    st.title("聴音ゲーム")
+with col_time:
+    show_timer() 
+
+mode = st.radio("出題モード", ["単音モード", "2和音モード (2音当て)", "3和音モード (コード当て)", "4和音モード (セブンス当て)"], horizontal=True, key="mode_select")
+
+col_set1, col_set2 = st.columns(2)
+with col_set1:
+    st.radio("連続出題数", [1, 2, 3, 4], format_func=lambda x: "1音 (通常)" if x==1 else f"{x}連続", horizontal=True, key="seq_length")
+with col_set2:
+    if mode == "3和音モード (コード当て)":
+        st.selectbox("レベルを選択してください", [
+            "ステップ1 (Major, Minor / 基本形のみ)", "ステップ2 (+ Diminished, Augmented / 基本形のみ)",
+            "ステップ3 (+ 転回形)", "ステップ4 (+ sus2, sus4 / 転回形あり)"
+        ], key="step_choice_3")
+    elif mode == "4和音モード (セブンス当て)":
+        st.selectbox("レベルを選択してください", [
+            "ステップ1 (M7, m7, 7 / 基本形のみ)", "ステップ2 (+ m7b5, dim7 / 基本形のみ)", "ステップ3 (+ 転回形あり)"
+        ], key="step_choice_4")
+
+if st.button("新しい問題を出題", type="primary"):
+    generate_new_question()
+
+st.divider()
+
+if st.session_state.audio_data is not None:
+    st.subheader("🔊 音を聴いて答えよう")
+    st.audio(st.session_state.audio_data, format="audio/wav")
+    
+    seq_len = st.session_state.current_seq_len
+    user_choices = []
+    
+    # --- UIの動的生成 ---
+    if st.session_state.current_mode == "単音モード":
+        cols = st.columns(seq_len)
+        for i in range(seq_len):
+            with cols[i]:
+                label = f"【{i+1}音目】" if seq_len > 1 else "この音は何ですか？"
+                user_choices.append(st.selectbox(label, ["(選択)"] + NOTE_NAMES, key=f"ans_single_{i}"))
+                
+    elif st.session_state.current_mode == "2和音モード (2音当て)":
+        for i in range(seq_len):
+            if seq_len > 1: st.write(f"**【{i+1}和音目】**")
+            col1, col2 = st.columns(2)
+            with col1: a1 = st.selectbox("音 1", ["(選択)"] + NOTE_NAMES, key=f"ans_2c_1_{i}")
+            with col2: a2 = st.selectbox("音 2", ["(選択)"] + NOTE_NAMES, key=f"ans_2c_2_{i}")
+            user_choices.append([a1, a2])
+            
+    elif st.session_state.current_mode in ["3和音モード (コード当て)", "4和音モード (セブンス当て)"]:
+        num_notes = 3 if "3和音" in st.session_state.current_mode else 4
+        
+        for i in range(seq_len):
+            if seq_len > 1: st.write(f"**【{i+1}和音目】**")
+            
+            # タブを使って回答方法を2種類用意する
+            tab1, tab2 = st.tabs(["🎵 コード名で答える", "🎹 構成音で答える"])
+            
+            with tab1:
+                col1, col2 = st.columns(2)
+                with col1: r = st.selectbox("ルート音", ["(選択)"] + NOTE_NAMES, key=f"ans_chord_r_{i}")
+                with col2: q = st.selectbox("コードの種類", ["(選択)"] + st.session_state.options, key=f"ans_chord_q_{i}")
+                
+            with tab2:
+                st.caption("鳴っている音をすべて選んでください（順不同でも正解になります）")
+                cols = st.columns(num_notes)
+                note_ans = []
+                for j in range(num_notes):
+                    with cols[j]:
+                        note_ans.append(st.selectbox(f"音 {j+1}", ["(選択)"] + NOTE_NAMES, key=f"ans_chord_n_{i}_{j}"))
+                        
+            # 両方の入力データを保存
+            user_choices.append({
+                'chord_ans': {'root': r, 'quality': q},
+                'notes_ans': note_ans
+            })
+
+    # --- 回答ボタン ---
+    st.write("") 
+    col_btn1, col_btn2 = st.columns(2)
+    with col_btn1:
+        ans_button = st.button("回答する", type="primary", use_container_width=True)
+    with col_btn2:
+        if st.button("次の問題に行く", use_container_width=True):
+            generate_new_question()
+            st.rerun()
+
+    # --- 判定処理 ---
+    if ans_button:
+        is_complete = True
+        is_correct = True
+        
+        for i in range(seq_len):
+            ans = user_choices[i]
+            correct = st.session_state.current_answer[i]
+            
+            if st.session_state.current_mode == "単音モード":
+                if ans == "(選択)": is_complete = False
+                elif ans != correct: is_correct = False
+                
+            elif st.session_state.current_mode == "2和音モード (2音当て)":
+                if "(選択)" in ans: is_complete = False
+                elif sorted(ans) != correct: is_correct = False
+                
+            else: # 3和音・4和音モード
+                ans_chord = ans['chord_ans']
+                ans_notes = ans['notes_ans']
+                
+                # 入力チェック
+                chord_filled = (ans_chord['root'] != "(選択)" and ans_chord['quality'] != "(選択)")
+                notes_filled = all(n != "(選択)" for n in ans_notes)
+                
+                if not chord_filled and not notes_filled:
+                    is_complete = False # どちらも未入力なら警告
+                else:
+                    is_this_chord_correct = False
+                    
+                    # 1. コード名での判定
+                    if chord_filled:
+                        if ans_chord['root'] == correct['root'] and ans_chord['quality'] == correct['quality']:
+                            is_this_chord_correct = True
+                            
+                    # 2. 構成音での判定（順番は問わない）
+                    if notes_filled:
+                        if sorted(ans_notes) == sorted(correct['notes']):
+                            is_this_chord_correct = True
+                            
+                    # どちらの判定方法でも正解でなければ、誤答
+                    if not is_this_chord_correct:
+                        is_correct = False
+
+        if not is_complete:
+            st.warning("すべての項目を選択してください！（和音の場合は「コード名」か「構成音」のどちらかをすべて埋めてください）")
+        else:
+            actual_text = " ➡️ ".join(st.session_state.actual_note) 
+            if is_correct:
+                st.success(f"大正解！🎉 \n\n鳴っていたのは\n\n**{actual_text}**\n\nでした！")
+            else:
+                st.error(f"残念！\n\n正解は\n\n**{actual_text}**\n\nでした。")
