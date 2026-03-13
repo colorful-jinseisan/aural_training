@@ -63,7 +63,7 @@ def get_chord_options(mode, step_choice):
         return allowed
     return []
 
-# --- 2. ピアノ風の音声データを生成 ---
+# --- 2. ピアノ風の音声データを生成 (倍音追加・スマホ低音対応版) ---
 def create_sequence_audio_bytes(sequence_frequencies, duration_per_chord=2.0, gap_duration=0.6, sample_rate=44100):
     all_waves = []
     gap_wave = np.zeros(int(gap_duration * sample_rate)) 
@@ -73,12 +73,39 @@ def create_sequence_audio_bytes(sequence_frequencies, duration_per_chord=2.0, ga
         wave = np.zeros_like(t)
         
         for freq in frequencies:
+            # 基本の倍音構成
+            a1 = 1.0   # 基音（元の音）
+            a2 = 0.5   # 2倍音（1オクターブ上）
+            a3 = 0.25  # 3倍音（1オクターブ＋完全5度上）
+            a4 = 0.10  # 4倍音（2オクターブ上）
+            a5 = 0.0   # 5倍音（通常は鳴らさない）
+            
+            # --- スマホスピーカー対策（ミッシング・ファンダメンタル効果） ---
+            # C4(約261Hz)より低い音の場合、倍音を極端にブーストして脳に低音を錯覚させる
+            if freq < 261.63:
+                boost = 261.63 / freq # 音が低くなるほどこの数値が大きくなる
+                a2 = min(1.2, a2 * (boost ** 0.7))
+                a3 = min(0.9, a3 * (boost ** 0.8))
+                a4 = min(0.6, a4 * (boost ** 0.9))
+                a5 = min(0.4, 0.05 * (boost ** 1.0)) # 低音の時だけ5倍音も追加
+                
             note_wave = (
-                1.00 * np.sin(2 * np.pi * freq * t) +
-                0.50 * np.sin(2 * np.pi * freq * 2 * t) +
-                0.25 * np.sin(2 * np.pi * freq * 3 * t) +
-                0.10 * np.sin(2 * np.pi * freq * 4 * t)
+                a1 * np.sin(2 * np.pi * freq * t) +
+                a2 * np.sin(2 * np.pi * freq * 2 * t) +
+                a3 * np.sin(2 * np.pi * freq * 3 * t) +
+                a4 * np.sin(2 * np.pi * freq * 4 * t) +
+                a5 * np.sin(2 * np.pi * freq * 5 * t)
             )
+            
+            # 倍音を追加した分、波形の形が崩れないように全体をならす
+            note_wave = note_wave / (a1 + a2 + a3 + a4 + a5)
+            
+            # --- 全体の音量補正（イコライザー） ---
+            vol_comp = (440.0 / freq) ** 0.9
+            vol_comp = max(0.6, min(vol_comp, 3.0))
+            note_wave = note_wave * vol_comp
+            
+            # エンベロープ処理
             attack_time = 0.02
             attack_samples = int(attack_time * sample_rate)
             envelope = np.ones_like(t)
@@ -89,7 +116,12 @@ def create_sequence_audio_bytes(sequence_frequencies, duration_per_chord=2.0, ga
             wave += note_wave * envelope
             
         if len(frequencies) > 0:
-            wave = wave / np.max(np.abs(wave)) * 0.8 
+            wave = (wave / len(frequencies)) * 0.4
+            
+            max_amplitude = np.max(np.abs(wave))
+            if max_amplitude > 0.95:
+                wave = (wave / max_amplitude) * 0.95
+                
         all_waves.append(wave)
         
     final_wave = []
